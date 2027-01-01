@@ -16,7 +16,65 @@
  */
 package brut.androlib.meta;
 
-public class VersionInfo {
-    public String versionCode;
-    public String versionName;
+import brut.yaml.YamlPullParser;
+import brut.yaml.YamlSerializable;
+import brut.yaml.YamlSerializer;
+
+import java.io.IOException;
+
+public class VersionInfo implements YamlSerializable {
+    private Integer mVersionCode;
+    private String mVersionName;
+
+    public VersionInfo() {
+        clear();
+    }
+
+    public void clear() {
+        mVersionCode = null;
+        mVersionName = null;
+    }
+
+    public boolean isEmpty() {
+        return mVersionCode == null
+            && mVersionName == null;
+    }
+
+    @Override
+    public void onEntry(YamlPullParser parser) throws IOException {
+        switch (parser.getKey()) {
+            case "versionCode":
+                mVersionCode = parser.getInt();
+                break;
+            case "versionName":
+                mVersionName = parser.getString();
+                break;
+        }
+    }
+
+    @Override
+    public void serialize(YamlSerializer serial) throws IOException {
+        if (mVersionCode != null) {
+            serial.writeInt("versionCode", mVersionCode);
+        }
+        if (mVersionName != null) {
+            serial.writeString("versionName", mVersionName);
+        }
+    }
+
+    public int getVersionCode() {
+        return mVersionCode != null ? mVersionCode : -1;
+    }
+
+    public void setVersionCode(int versionCode) {
+        mVersionCode = versionCode;
+    }
+
+    public String getVersionName() {
+        return mVersionName;
+    }
+
+    public void setVersionName(String versionName) {
+        mVersionName = versionName;
+    }
 }

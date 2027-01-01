@@ -16,21 +16,21 @@
  */
 package brut.androlib.res.decoder;
 
-import brut.androlib.AndrolibException;
-import org.apache.commons.io.IOUtils;
+import brut.androlib.exceptions.AndrolibException;
+import com.google.common.io.ByteStreams;
 
-import java.io.IOException;
 import java.io.InputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 
 public class ResRawStreamDecoder implements ResStreamDecoder {
+
     @Override
-    public void decode(InputStream in, OutputStream out)
-            throws AndrolibException {
+    public void decode(InputStream in, OutputStream out) throws AndrolibException {
         try {
-            IOUtils.copy(in, out);
+            ByteStreams.copy(in, out);
         } catch (IOException ex) {
-            throw new AndrolibException("Could not decode raw stream", ex);
+            throw new AndrolibException("Could not decode raw stream.", ex);
         }
     }
 }

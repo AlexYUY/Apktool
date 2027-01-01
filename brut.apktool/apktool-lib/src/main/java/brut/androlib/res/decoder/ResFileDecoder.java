@@ -16,166 +16,120 @@
  */
 package brut.androlib.res.decoder;
 
-import brut.androlib.AndrolibException;
-import brut.androlib.err.CantFind9PatchChunkException;
-import brut.androlib.err.RawXmlEncounteredException;
-import brut.androlib.res.data.ResResource;
-import brut.androlib.res.data.value.ResBoolValue;
-import brut.androlib.res.data.value.ResFileValue;
-import brut.directory.DirUtil;
-import brut.directory.Directory;
-import brut.directory.DirectoryException;
+import brut.androlib.ApkFile;
+import brut.androlib.exceptions.AndrolibException;
+import brut.androlib.exceptions.NinePatchNotFoundException;
+import brut.androlib.exceptions.RawXmlEncounteredException;
+import brut.androlib.res.table.ResEntry;
+import brut.androlib.res.table.value.ResFileReference;
+import brut.androlib.res.table.value.ResPrimitive;
+import brut.androlib.res.table.value.ResString;
+import brut.common.Log;
+import brut.util.IOUtils;
 
-import java.io.*;
+import java.io.InputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Map;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 public class ResFileDecoder {
-    private final ResStreamDecoderContainer mDecoders;
+    private static final String TAG = ResFileDecoder.class.getName();
 
-    public ResFileDecoder(ResStreamDecoderContainer decoders) {
-        this.mDecoders = decoders;
+    public enum Type { UNKNOWN, BINARY_XML, PNG_9PATCH }
+
+    private final ApkFile mApkFile;
+    private final Map<Type, ResStreamDecoder> mDecoders;
+
+    public ResFileDecoder(ApkFile apkFile, Map<Type, ResStreamDecoder> decoders) {
+        mApkFile = apkFile;
+        mDecoders = decoders;
     }
 
-    public void decode(ResResource res, Directory inDir, Directory outDir, Map<String, String> resFileMapping)
-            throws AndrolibException {
+    public void decode(ResEntry entry, Path outDir, Map<String, String> resFileMap) throws AndrolibException {
+        String name = ((ResFileReference) entry.getValue()).getPath();
 
-        ResFileValue fileValue = (ResFileValue) res.getValue();
-        String inFilePath = fileValue.toString();
-        String inFileName = fileValue.getStrippedPath();
-        String outResName = res.getFilePath();
-        String typeName = res.getResSpec().getType().getName();
-
-        String ext = null;
-        String outFileName;
-        int extPos = inFileName.lastIndexOf(".");
-        if (extPos == -1) {
-            outFileName = outResName;
-        } else {
-            ext = inFileName.substring(extPos).toLowerCase();
-            outFileName = outResName + ext;
+        // Some apps have string values where they shouldn't be.
+        // We assumed that they are file references, but if no such file then fall back to a string value.
+        if (!mApkFile.hasEntry(name)) {
+            entry.setValue(new ResString(name));
+            return;
         }
 
-        String outFilePath = "res/" + outFileName;
-        if (!inFilePath.equals(outFilePath)) {
-            resFileMapping.put(inFilePath, outFilePath);
+        // Get input file extension.
+        String ext = name.endsWith(".9.png") ? "9.png" : IOUtils.getFileExtension(name, '/').toLowerCase(Locale.ROOT);
+
+        // Use aapt2-like logic to determine which decoder to use.
+        // TODO: Determine by magic bytes and fill in stripped extensions?
+        Type type = Type.UNKNOWN;
+        if (!ext.isEmpty() && !entry.getType().getName().equals("raw")) {
+            switch (ext) {
+                case "xml":
+                case "xsd":
+                    type = Type.BINARY_XML;
+                    break;
+                case "9.png":
+                    type = Type.PNG_9PATCH;
+                    break;
+            }
         }
 
+        // Generate output file name from entry.
+        String outFileName = "res/" + entry.getType().getName() + entry.getType().getConfig().toQualifiers()
+                           + "/" + entry.getName() + (ext.isEmpty() ? "" : "." + ext);
+
+        // Map input file name to output file name.
+        resFileMap.put(name, outFileName);
+
+        Log.d(TAG, "Decoding file " + name + " to " + outFileName);
         try {
-            if (typeName.equals("raw")) {
-                decode(inDir, inFilePath, outDir, outFileName, "raw");
-                return;
-            }
-            if (typeName.equals("font") && !".xml".equals(ext)) {
-                decode(inDir, inFilePath, outDir, outFileName, "raw");
-                return;
-            }
-            if (typeName.equals("drawable") || typeName.equals("mipmap")) {
-                if (inFileName.toLowerCase().endsWith(".9" + ext)) {
-                    outFileName = outResName + ".9" + ext;
+            Path outFile = outDir.resolve(outFileName);
 
-                    // check for htc .r.9.png
-                    if (inFileName.toLowerCase().endsWith(".r.9" + ext)) {
-                        outFileName = outResName + ".r.9" + ext;
-                    }
-
-                    // check for raw 9patch images
-                    for (String extension : RAW_9PATCH_IMAGE_EXTENSIONS) {
-                        if (inFileName.toLowerCase().endsWith("." + extension)) {
-                            copyRaw(inDir, outDir, inFilePath, outFileName);
-                            return;
-                        }
-                    }
-
-                    // check for xml 9 patches which are just xml files
-                    if (inFileName.toLowerCase().endsWith(".xml")) {
-                        decode(inDir, inFilePath, outDir, outFileName, "xml");
-                        return;
-                    }
-
-                    try {
-                        decode(inDir, inFilePath, outDir, outFileName, "9patch");
-                        return;
-                    } catch (CantFind9PatchChunkException ex) {
-                        LOGGER.log(Level.WARNING, String.format(
-                            "Cant find 9patch chunk in file: \"%s\". Renaming it to *.png.", inFileName
-                        ), ex);
-                        outDir.removeFile(outFileName);
-                        outFileName = outResName + ext;
-                    }
-                }
-
-                // check for raw image
-                for (String extension : RAW_IMAGE_EXTENSIONS) {
-                    if (inFileName.toLowerCase().endsWith("." + extension)) {
-                        copyRaw(inDir, outDir, inFilePath, outFileName);
-                        return;
-                    }
-                }
-
-                if (!".xml".equals(ext)) {
-                    decode(inDir, inFilePath, outDir, outFileName, "raw");
+            if (type != Type.UNKNOWN) {
+                try {
+                    decode(type, name, outFile);
                     return;
+                } catch (RawXmlEncounteredException ignored) {
+                    // Assume the file is a raw XML.
+                    Log.d(TAG, "Could not decode binary XML file: " + name);
+                } catch (NinePatchNotFoundException ignored) {
+                    // Assume the file is a raw PNG.
+                    // Some apps contain unprocessed dummy 3x3 9-patch PNGs.
+                    // Extract them as-is, let aapt2 process them properly later.
+                    Log.d(TAG, "Could not find 9-patch chunk in file: " + name);
                 }
             }
 
-            decode(inDir, inFilePath, outDir, outFileName, "xml");
-        } catch (RawXmlEncounteredException ex) {
-            // If we got an error to decode XML, lets assume the file is in raw format.
-            // This is a large assumption, that might increase runtime, but will save us for situations where
-            // XSD files are AXML`d on aapt1, but left in plaintext in aapt2.
-            decode(inDir, inFilePath, outDir, outFileName, "raw");
-        } catch (AndrolibException ex) {
-            LOGGER.log(Level.SEVERE, String.format(
-                "Could not decode file, replacing by FALSE value: %s",
-            inFileName), ex);
-            res.replace(new ResBoolValue(false, 0, null));
+            decode(Type.UNKNOWN, name, outFile);
+        } catch (AndrolibException | IOException ignored) {
+            Log.w(TAG, "Could not decode file, replacing with NULL value: " + name);
+            entry.setValue(ResPrimitive.NULL);
         }
     }
 
-    public void decode(Directory inDir, String inFileName, Directory outDir,
-                       String outFileName, String decoder) throws AndrolibException {
+    private void decode(Type type, String name, Path outFile) throws AndrolibException, IOException {
+        ResStreamDecoder decoder = mDecoders.get(type);
+        if (decoder == null) {
+            throw new IllegalStateException("Undefined decoder for file type: " + type);
+        }
+
+        if (!Files.deleteIfExists(outFile)) {
+            IOUtils.createParentDirectories(outFile);
+        }
         try (
-                InputStream in = inDir.getFileInput(inFileName);
-                OutputStream out = outDir.getFileOutput(outFileName)
+            InputStream in = mApkFile.getEntry(name).getInputStream();
+            OutputStream out = Files.newOutputStream(outFile)
         ) {
-            mDecoders.decode(in, out, decoder);
-        } catch (DirectoryException | IOException ex) {
-            throw new AndrolibException(ex);
+            decoder.decode(in, out);
+        } catch (AndrolibException | IOException ex) {
+            try {
+                Files.deleteIfExists(outFile);
+            } catch (IOException suppressed) {
+                ex.addSuppressed(suppressed);
+            }
+            throw ex;
         }
     }
-
-    public void copyRaw(Directory inDir, Directory outDir, String inFilename,
-                        String outFilename) throws AndrolibException {
-        try {
-            DirUtil.copyToDir(inDir, outDir, inFilename, outFilename);
-        } catch (DirectoryException ex) {
-            throw new AndrolibException(ex);
-        }
-    }
-
-    public void decodeManifest(Directory inDir, String inFileName,
-                               Directory outDir, String outFileName) throws AndrolibException {
-        try (
-                InputStream in = inDir.getFileInput(inFileName);
-                OutputStream out = outDir.getFileOutput(outFileName)
-        ) {
-            ((XmlPullStreamDecoder) mDecoders.getDecoder("xml")).decodeManifest(in, out);
-        } catch (DirectoryException | IOException ex) {
-            throw new AndrolibException(ex);
-        }
-    }
-
-    private final static Logger LOGGER = Logger.getLogger(ResFileDecoder.class.getName());
-
-    private final static String[] RAW_IMAGE_EXTENSIONS = new String[] {
-        "m4a", // apple
-        "qmg", // samsung
-    };
-
-    private final static String[] RAW_9PATCH_IMAGE_EXTENSIONS = new String[] {
-        "qmg", // samsung
-        "spi", // samsung
-    };
 }

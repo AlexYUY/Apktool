@@ -16,124 +16,149 @@
  */
 package brut.androlib;
 
-import brut.androlib.meta.MetaInfo;
-import brut.common.BrutException;
-import brut.directory.ExtFile;
-import brut.directory.FileDirectory;
-import org.custommonkey.xmlunit.*;
-import org.xml.sax.SAXException;
+import brut.androlib.Config;
+import brut.androlib.res.Framework;
+import brut.common.Log;
+import brut.util.IOUtils;
 
-import java.io.File;
-import java.io.FileReader;
+import java.io.InputStream;
 import java.io.IOException;
 import java.io.Reader;
-import java.util.Map;
-import java.util.Set;
-import java.util.logging.Logger;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Iterator;
+import java.util.stream.Stream;
 
+import org.junit.*;
+import static org.junit.Assert.assertTrue;
+import org.custommonkey.xmlunit.*;
 import static org.custommonkey.xmlunit.XMLAssert.assertXMLEqual;
-import static org.junit.Assert.*;
 
-public class BaseTest {
+public abstract class BaseTest {
+    private static final String TAG = "TEST";
 
-    protected void compareUnknownFiles() throws BrutException {
-        MetaInfo control = new Androlib().readMetaFile(sTestOrigDir);
-        MetaInfo test = new Androlib().readMetaFile(sTestNewDir);
-        assertNotNull(control.unknownFiles);
-        assertNotNull(test.unknownFiles);
+    protected static Config sConfig;
+    protected static Path sTmpDir;
+    protected static Path sTestOrigDir;
+    protected static Path sTestNewDir;
 
-        Map<String, String> controlFiles = control.unknownFiles;
-        Map<String, String> testFiles = test.unknownFiles;
-        assertEquals(controlFiles.size(), testFiles.size());
-
-        // Make sure that the compression methods are still the same
-        for (Map.Entry<String, String> controlEntry : controlFiles.entrySet()) {
-            assertEquals(controlEntry.getValue(), testFiles.get(controlEntry.getKey()));
-        }
+    static {
+        XMLUnit.setEnableXXEProtection(true);
+        XMLUnit.setIgnoreAttributeOrder(true);
+        XMLUnit.setIgnoreWhitespace(true);
     }
 
-    protected void compareBinaryFolder(String path, boolean res) throws BrutException, IOException {
-        boolean exists = true;
+    private static void cleanFrameworkFile() throws Exception {
+        Files.deleteIfExists(new Framework(sConfig).getDirectory().resolve("1.apk"));
+    }
 
-        String prefixPath = "";
-        if (res) {
-            prefixPath = File.separatorChar + "res" + File.separatorChar;
-        }
+    @BeforeClass
+    public static void beforeEachClass() throws Exception {
+        sConfig = new Config(TAG);
+        cleanFrameworkFile();
 
-        String location = prefixPath + path;
+        sTmpDir = Files.createTempDirectory("BRUT");
+    }
 
-        FileDirectory fileDirectory = new FileDirectory(sTestOrigDir, location);
+    @AfterClass
+    public static void afterEachClass() throws Exception {
+        sTestOrigDir = null;
+        sTestNewDir = null;
 
-        Set<String> files = fileDirectory.getFiles(true);
-        for (String filename : files) {
+        IOUtils.deleteDirectory(sTmpDir);
+        sTmpDir = null;
 
-            File control = new File((sTestOrigDir + location), filename);
-            File test =  new File((sTestNewDir + location), filename);
+        cleanFrameworkFile();
+        sConfig = null;
+    }
 
-            if (! test.isFile() || ! control.isFile()) {
-                exists = false;
+    @Before
+    public void beforeEachTest() {
+        sConfig = new Config(TAG);
+    }
+
+    protected static void log(String message) {
+        Log.i(TAG, message);
+    }
+
+    protected static void log(String message, Object... args) {
+        Log.i(TAG, message, args);
+    }
+
+    protected static void copyResourceDir(Class<?> clz, String path, Path dest) throws Exception {
+        Path src = Paths.get(clz.getClassLoader().getResource(path).toURI());
+        IOUtils.copyDirectory(src, dest);
+    }
+
+    protected static String readTextFile(Path file) throws Exception {
+        return new String(Files.readAllBytes(file));
+    }
+
+    protected static byte[] readHeaderOfFile(Path file, int size) throws Exception {
+        byte[] buffer = new byte[size];
+
+        try (InputStream in = Files.newInputStream(file)) {
+            if (in.read(buffer) != buffer.length) {
+                throw new IOException("File size too small for buffer length: " + size);
             }
         }
 
-        assertTrue(exists);
+        return buffer;
     }
 
-    protected void compareResFolder(String path) throws BrutException, IOException {
-        compareBinaryFolder(path, true);
+    protected static String replaceNewlines(String value) {
+        return value.replaceAll("[\n\r]", "");
     }
 
-    protected void compareLibsFolder(String path) throws BrutException, IOException {
-        compareBinaryFolder(File.separatorChar + path, false);
+    protected static void compareBinaryFolder(String path) throws Exception {
+        compareBinaryFolder(sTestOrigDir, sTestNewDir, path);
     }
 
-    protected void compareAssetsFolder(String path) throws BrutException, IOException {
-        compareBinaryFolder(File.separatorChar + "assets" + File.separatorChar + path, false);
+    protected static void compareBinaryFolder(Path controlDir, Path testDir, String path) throws Exception {
+        Path control = controlDir.resolve(path);
+        Path test = testDir.resolve(path);
+
+        try (Stream<Path> stream = Files.walk(control)) {
+            Iterator<Path> it = stream.filter(Files::isRegularFile).iterator();
+            while (it.hasNext()) {
+                String fileName = control.relativize(it.next()).toString();
+
+                assertTrue(Files.isRegularFile(test.resolve(fileName)));
+            }
+        }
     }
 
-    protected void compareValuesFiles(String path) throws BrutException {
-        compareXmlFiles("res/" + path, new ElementNameAndAttributeQualifier("name"));
+    protected static void compareValuesFiles(String path) throws Exception {
+        compareValuesFiles(sTestOrigDir, sTestNewDir, path);
     }
 
-    protected void compareXmlFiles(String path) throws BrutException {
-        compareXmlFiles(path, null);
+    protected static void compareValuesFiles(Path controlDir, Path testDir, String path) throws Exception {
+        compareXmlFiles(controlDir, testDir, "res/" + path, new ElementNameAndAttributeQualifier("name"));
     }
 
-    protected  void checkFolderExists(String path) {
-        File f =  new File(sTestNewDir, path);
-
-        assertTrue(f.isDirectory());
+    protected static void compareXmlFiles(String path) throws Exception {
+        compareXmlFiles(sTestOrigDir, sTestNewDir, path, null);
     }
 
-    protected boolean isTransparent(int pixel) {
-        return pixel >> 24 == 0x00;
+    protected static void compareXmlFiles(Path controlDir, Path testDir, String path) throws Exception {
+        compareXmlFiles(controlDir, testDir, path, null);
     }
 
-    private void compareXmlFiles(String path, ElementQualifier qualifier) throws BrutException {
-        DetailedDiff diff;
-        try {
-            Reader control = new FileReader(new File(sTestOrigDir, path));
-            Reader test = new FileReader(new File(sTestNewDir, path));
-
+    private static void compareXmlFiles(Path controlDir, Path testDir, String path, ElementQualifier qualifier) throws Exception {
+        try (
+            Reader control = Files.newBufferedReader(controlDir.resolve(path));
+            Reader test = Files.newBufferedReader(testDir.resolve(path))
+        ) {
             if (qualifier == null) {
-                XMLUnit.setIgnoreWhitespace(true);
-                XMLUnit.setIgnoreAttributeOrder(true);
-                XMLUnit.setCompareUnmatched(false);
                 assertXMLEqual(control, test);
                 return;
             }
 
-            diff = new DetailedDiff(new Diff(control, test));
-        } catch (SAXException | IOException ex) {
-            throw new BrutException(ex);
+            DetailedDiff diff = new DetailedDiff(new Diff(control, test));
+            diff.overrideElementQualifier(qualifier);
+
+            assertTrue(path + ": " + diff.getAllDifferences().toString(), diff.similar());
         }
-
-        diff.overrideElementQualifier(qualifier);
-        assertTrue(path + ": " + diff.getAllDifferences().toString(), diff.similar());
     }
-
-    protected static ExtFile sTmpDir;
-    protected static ExtFile sTestOrigDir;
-    protected static ExtFile sTestNewDir;
-
-    protected final static Logger LOGGER = Logger.getLogger(BaseTest.class.getName());
 }

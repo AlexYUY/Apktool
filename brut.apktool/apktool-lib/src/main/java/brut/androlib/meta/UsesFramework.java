@@ -16,9 +16,65 @@
  */
 package brut.androlib.meta;
 
+import brut.yaml.YamlPullParser;
+import brut.yaml.YamlSerializable;
+import brut.yaml.YamlSerializer;
+
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
-public class UsesFramework {
-    public List<Integer> ids;
-    public String tag;
+public class UsesFramework implements YamlSerializable {
+    private final List<Integer> mIds;
+    private String mTag;
+
+    public UsesFramework() {
+        mIds = new ArrayList<>();
+        clear();
+    }
+
+    public void clear() {
+        mIds.clear();
+        mTag = null;
+    }
+
+    public boolean isEmpty() {
+        return mIds.isEmpty()
+            && mTag == null;
+    }
+
+    @Override
+    public void onEntry(YamlPullParser parser) throws IOException {
+        switch (parser.getKey()) {
+            case "ids":
+                mIds.clear();
+                parser.readIntSeq(mIds);
+                break;
+            case "tag":
+                mTag = parser.getString();
+                break;
+        }
+    }
+
+    @Override
+    public void serialize(YamlSerializer serial) throws IOException {
+        if (!mIds.isEmpty()) {
+            serial.writeIntSeq("ids", mIds);
+        }
+        if (mTag != null) {
+            serial.writeString("tag", mTag);
+        }
+    }
+
+    public List<Integer> getIds() {
+        return mIds;
+    }
+
+    public String getTag() {
+        return mTag;
+    }
+
+    public void setTag(String tag) {
+        mTag = tag;
+    }
 }

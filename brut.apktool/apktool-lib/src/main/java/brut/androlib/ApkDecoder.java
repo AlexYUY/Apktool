@@ -16,453 +16,307 @@
  */
 package brut.androlib;
 
-import brut.androlib.err.InFileNotFoundException;
-import brut.androlib.err.OutDirExistsException;
-import brut.androlib.err.UndefinedResObjectException;
-import brut.androlib.meta.MetaInfo;
-import brut.androlib.meta.PackageInfo;
-import brut.androlib.meta.UsesFramework;
-import brut.androlib.meta.VersionInfo;
-import brut.androlib.res.AndrolibResources;
-import brut.androlib.res.data.ResPackage;
-import brut.androlib.res.data.ResTable;
-import brut.directory.ExtFile;
-import brut.androlib.res.xml.ResXmlPatcher;
-import brut.common.BrutException;
-import brut.directory.DirectoryException;
-import brut.util.OS;
-import com.google.common.base.Strings;
+import brut.androlib.exceptions.AndrolibException;
+import brut.androlib.exceptions.InFileNotFoundException;
+import brut.androlib.exceptions.OutDirExistsException;
+import brut.androlib.meta.ApkInfo;
+import brut.androlib.res.ResDecoder;
+import brut.androlib.smali.SmaliDecoder;
+import brut.common.Log;
+import brut.util.BackgroundWorker;
+import brut.util.IOUtils;
+import brut.zip.ZipArchiveEntry;
+import brut.zip.ZipUtils;
+import com.google.common.collect.ImmutableSet;
 
-import java.io.File;
 import java.io.IOException;
-import java.util.*;
-import java.util.logging.Logger;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.LinkOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 public class ApkDecoder {
-    public ApkDecoder() {
-        this(new Androlib());
-    }
+    private static final String TAG = ApkDecoder.class.getName();
 
-    public ApkDecoder(Androlib androlib) {
-        mAndrolib = androlib;
-    }
+    static final String[] RAW_DIRS = { "assets", "lib" };
+    private static final Pattern CLASSES_FILES_PATTERN = Pattern.compile("classes([2-9]|[1-9][0-9]+)?\\.dex");
+    private static final Pattern ORIGINAL_FILES_PATTERN = Pattern.compile(
+        "AndroidManifest\\.xml|META-INF/[^/]+\\.(RSA|SF|MF)|stamp-cert-sha256");
+    private static final Pattern STANDARD_FILES_PATTERN = Pattern.compile(
+        "resources\\.arsc|(" + String.join("|", RAW_DIRS) + ")/.*|"
+      + CLASSES_FILES_PATTERN.pattern() + "|" + ORIGINAL_FILES_PATTERN.pattern());
+    private static final Set<String> NO_COMPRESS_EXTS = ImmutableSet.of(
+        "dex", "arsc", "so", "jpg", "jpeg", "png", "gif", "wav", "mp2", "mp3", "ogg", "aac", "mpg", "mpeg", "mid",
+        "midi", "smf", "jet", "rtttl", "imy", "xmf", "mp4", "m4a", "m4v", "3gp", "3gpp", "3g2", "3gpp2", "amr", "awb",
+        "wma", "wmv", "webm", "webp", "mkv");
 
-    public ApkDecoder(File apkFile) {
-        this(apkFile, new Androlib());
-    }
+    private final ApkFile mApkFile;
+    private final Config mConfig;
+    private final AtomicReference<Exception> mFirstError;
 
-    public ApkDecoder(File apkFile, Androlib androlib) {
-        mAndrolib = androlib;
-        setApkFile(apkFile);
-    }
+    private SmaliDecoder mSmaliDecoder;
+    private ResDecoder mResDecoder;
+    private BackgroundWorker mWorker;
 
-    public void setApkFile(File apkFile) {
-        if (mApkFile != null) {
-            try {
-                mApkFile.close();
-            } catch (IOException ignored) {}
+    public ApkDecoder(Path apkFile, Config config) throws InFileNotFoundException {
+        if (!Files.isRegularFile(apkFile) || !Files.isReadable(apkFile)) {
+            throw new InFileNotFoundException(apkFile);
         }
-
-        mApkFile = new ExtFile(apkFile);
-        mResTable = null;
+        mApkFile = new ApkFile(apkFile);
+        mConfig = config;
+        mFirstError = new AtomicReference<>();
     }
 
-    public void setOutDir(File outDir) {
-        mOutDir = outDir;
+    public ApkInfo getApkInfo() {
+        return mApkFile.getApkInfo();
     }
 
-    public void decode() throws AndrolibException, IOException, DirectoryException {
+    public void decode(Path outDir) throws AndrolibException {
         try {
-            File outDir = getOutDir();
-            AndrolibResources.sKeepBroken = mKeepBrokenResources;
+            mSmaliDecoder = !mConfig.isDecodeSourcesNone()
+                ? new SmaliDecoder(mApkFile.getPath(), mConfig.isBaksmaliDebugMode()) : null;
+            mResDecoder = !mConfig.isDecodeResourcesNone() ? new ResDecoder(mApkFile, mConfig) : null;
+            mWorker = mConfig.getJobs() > 1 ? new BackgroundWorker(mConfig.getJobs() - 1) : null;
 
-            if (!mForceDelete && outDir.exists()) {
-                throw new OutDirExistsException();
-            }
-
-            if (!mApkFile.isFile() || !mApkFile.canRead()) {
-                throw new InFileNotFoundException();
-            }
-
-            try {
-                OS.rmdir(outDir);
-            } catch (BrutException ex) {
-                throw new AndrolibException(ex);
-            }
-            outDir.mkdirs();
-
-            LOGGER.info("Using Apktool " + Androlib.getVersion() + " on " + mApkFile.getName());
-
-            if (hasResources()) {
-                switch (mDecodeResources) {
-                    case DECODE_RESOURCES_NONE:
-                        mAndrolib.decodeResourcesRaw(mApkFile, outDir);
-                        if (mForceDecodeManifest == FORCE_DECODE_MANIFEST_FULL) {
-                            // done after raw decoding of resources because copyToDir overwrites dest files
-                            if (hasManifest()) {
-                                mAndrolib.decodeManifestWithResources(mApkFile, outDir, getResTable());
-                            }
-                        }
-                        break;
-                    case DECODE_RESOURCES_FULL:
-                        if (hasManifest()) {
-                            mAndrolib.decodeManifestWithResources(mApkFile, outDir, getResTable());
-                        }
-                        mAndrolib.decodeResourcesFull(mApkFile, outDir, getResTable());
-                        break;
-                }
-            } else {
-                // if there's no resources.arsc, decode the manifest without looking
-                // up attribute references
-                if (hasManifest()) {
-                    if (mDecodeResources == DECODE_RESOURCES_FULL
-                            || mForceDecodeManifest == FORCE_DECODE_MANIFEST_FULL) {
-                        mAndrolib.decodeManifestFull(mApkFile, outDir, getResTable());
+            // We don't follow symlinks here for safety reasons.
+            if (Files.exists(outDir, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isDirectory(outDir, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!mConfig.isForced() && IOUtils.isNonEmptyDirectory(outDir)) {
+                        throw new OutDirExistsException(outDir);
                     }
-                    else {
-                        mAndrolib.decodeManifestRaw(mApkFile, outDir);
+                    IOUtils.deleteDirectory(outDir);
+                } else {
+                    if (!mConfig.isForced()) {
+                        throw new OutDirExistsException(outDir);
                     }
+                    Files.deleteIfExists(outDir);
+                }
+            }
+            Files.createDirectories(outDir);
+
+            Log.i(TAG, "Using Apktool " + mConfig.getVersion() + " on " + mApkFile.getPath().getFileName()
+                     + (mWorker != null ? " with " + mConfig.getJobs() + " threads" : ""));
+
+            decodeSources(outDir);
+            decodeResources(outDir);
+            decodeManifest(outDir);
+
+            if (mWorker != null) {
+                mWorker.waitForFinish();
+                if (mFirstError.get() != null) {
+                    throw mFirstError.get();
                 }
             }
 
-            if (hasSources()) {
-                switch (mDecodeSources) {
-                    case DECODE_SOURCES_NONE:
-                        mAndrolib.decodeSourcesRaw(mApkFile, outDir, "classes.dex");
-                        break;
-                    case DECODE_SOURCES_SMALI:
-                    case DECODE_SOURCES_SMALI_ONLY_MAIN_CLASSES:
-                        mAndrolib.decodeSourcesSmali(mApkFile, outDir, "classes.dex", mBakDeb, mApiLevel);
-                        break;
-                }
-            }
-
-            if (hasMultipleSources()) {
-                // foreach unknown dex file in root, lets disassemble it
-                Set<String> files = mApkFile.getDirectory().getFiles(true);
-                for (String file : files) {
-                    if (file.endsWith(".dex")) {
-                        if (! file.equalsIgnoreCase("classes.dex")) {
-                            switch(mDecodeSources) {
-                                case DECODE_SOURCES_NONE:
-                                    mAndrolib.decodeSourcesRaw(mApkFile, outDir, file);
-                                    break;
-                                case DECODE_SOURCES_SMALI:
-                                    mAndrolib.decodeSourcesSmali(mApkFile, outDir, file, mBakDeb, mApiLevel);
-                                    break;
-                                case DECODE_SOURCES_SMALI_ONLY_MAIN_CLASSES:
-                                    if (file.startsWith("classes") && file.endsWith(".dex")) {
-                                        mAndrolib.decodeSourcesSmali(mApkFile, outDir, file, mBakDeb, mApiLevel);
-                                    } else {
-                                        mAndrolib.decodeSourcesRaw(mApkFile, outDir, file);
-                                    }
-                                    break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            mAndrolib.decodeRawFiles(mApkFile, outDir, mDecodeAssets);
-            mAndrolib.decodeUnknownFiles(mApkFile, outDir);
-            mUncompressedFiles = new ArrayList<>();
-            mAndrolib.recordUncompressedFiles(mApkFile, mUncompressedFiles);
-            mAndrolib.writeOriginalFiles(mApkFile, outDir);
-            writeMetaFile();
+            copyOriginalFiles(outDir);
+            copyRawFiles(outDir);
+            copyUnknownFiles(outDir);
+            writeApkInfo(outDir);
+        } catch (AndrolibException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new AndrolibException(ex);
         } finally {
+            if (mWorker != null) {
+                mWorker.shutdownNow();
+            }
             try {
                 mApkFile.close();
-            } catch (IOException ignored) {}
-        }
-    }
-
-    public void setDecodeSources(short mode) throws AndrolibException {
-        if (mode != DECODE_SOURCES_NONE && mode != DECODE_SOURCES_SMALI && mode != DECODE_SOURCES_SMALI_ONLY_MAIN_CLASSES) {
-            throw new AndrolibException("Invalid decode sources mode: " + mode);
-        }
-        if (mDecodeSources == DECODE_SOURCES_NONE && mode == DECODE_SOURCES_SMALI_ONLY_MAIN_CLASSES) {
-            LOGGER.info("--only-main-classes cannot be paired with -s/--no-src. Ignoring.");
-            return;
-        }
-        mDecodeSources = mode;
-    }
-
-    public void setDecodeResources(short mode) throws AndrolibException {
-        if (mode != DECODE_RESOURCES_NONE && mode != DECODE_RESOURCES_FULL) {
-            throw new AndrolibException("Invalid decode resources mode");
-        }
-        mDecodeResources = mode;
-    }
-
-    public void setForceDecodeManifest(short mode) throws AndrolibException {
-        if (mode != FORCE_DECODE_MANIFEST_NONE && mode != FORCE_DECODE_MANIFEST_FULL) {
-            throw new AndrolibException("Invalid force decode manifest mode");
-        }
-        mForceDecodeManifest = mode;
-    }
-
-    public void setDecodeAssets(short mode) throws AndrolibException {
-        if (mode != DECODE_ASSETS_NONE && mode != DECODE_ASSETS_FULL) {
-            throw new AndrolibException("Invalid decode asset mode");
-        }
-        mDecodeAssets = mode;
-    }
-
-    public void setAnalysisMode(boolean mode) {
-        mAnalysisMode = mode;
-
-        if (mResTable != null) {
-            mResTable.setAnalysisMode(mode);
-        }
-    }
-
-    public void setApiLevel(int apiLevel) {
-        mApiLevel = apiLevel;
-    }
-
-    public void setBaksmaliDebugMode(boolean bakDeb) {
-        mBakDeb = bakDeb;
-    }
-
-    public void setForceDelete(boolean forceDelete) {
-        mForceDelete = forceDelete;
-    }
-
-    public void setFrameworkTag(String tag) {
-        mAndrolib.buildOptions.frameworkTag = tag;
-    }
-
-    public void setKeepBrokenResources(boolean keepBrokenResources) {
-        mKeepBrokenResources = keepBrokenResources;
-    }
-
-    public void setFrameworkDir(String dir) {
-        mAndrolib.buildOptions.frameworkFolderLocation = dir;
-    }
-
-    public ResTable getResTable() throws AndrolibException {
-        if (mResTable == null) {
-            boolean hasResources = hasResources();
-            boolean hasManifest = hasManifest();
-            if (! (hasManifest || hasResources)) {
-                throw new AndrolibException(
-                        "Apk doesn't contain either AndroidManifest.xml file or resources.arsc file");
+            } catch (IOException ignored) {
             }
-            mResTable = mAndrolib.getResTable(mApkFile, hasResources);
-            mResTable.setAnalysisMode(mAnalysisMode);
-        }
-        return mResTable;
-    }
-
-    public boolean hasSources() throws AndrolibException {
-        try {
-            return mApkFile.getDirectory().containsFile("classes.dex");
-        } catch (DirectoryException ex) {
-            throw new AndrolibException(ex);
         }
     }
 
-    public boolean hasMultipleSources() throws AndrolibException {
-        try {
-            Set<String> files = mApkFile.getDirectory().getFiles(false);
-            for (String file : files) {
-                if (file.endsWith(".dex")) {
-                    if (! file.equalsIgnoreCase("classes.dex")) {
-                        return true;
+    private void decodeSources(Path outDir) throws AndrolibException, IOException {
+        boolean allSrc = mConfig.isDecodeSourcesFull();
+        boolean noSrc = mConfig.isDecodeSourcesNone();
+
+        Iterator<ZipArchiveEntry> it = mApkFile.entries().iterator();
+        while (it.hasNext()) {
+            String name = it.next().getName();
+            if (allSrc ? name.endsWith(".dex") : CLASSES_FILES_PATTERN.matcher(name).matches()) {
+                if (noSrc) {
+                    copyRawFile(outDir, name);
+                } else {
+                    decodeSourcesSmali(outDir, name);
+                }
+            }
+        }
+    }
+
+    private void decodeSourcesSmali(Path outDir, String name) throws AndrolibException {
+        if (mWorker != null) {
+            mWorker.submit(() -> {
+                if (mFirstError.get() == null) {
+                    try {
+                        decodeSourcesSmaliJob(outDir, name);
+                    } catch (Exception ex) {
+                        mFirstError.compareAndSet(null, ex);
                     }
                 }
-            }
-
-            return false;
-        } catch (DirectoryException ex) {
-            throw new AndrolibException(ex);
-        }
-    }
-
-    public boolean hasManifest() throws AndrolibException {
-        try {
-            return mApkFile.getDirectory().containsFile("AndroidManifest.xml");
-        } catch (DirectoryException ex) {
-            throw new AndrolibException(ex);
-        }
-    }
-
-    public boolean hasResources() throws AndrolibException {
-        try {
-            return mApkFile.getDirectory().containsFile("resources.arsc");
-        } catch (DirectoryException ex) {
-            throw new AndrolibException(ex);
-        }
-    }
-
-    public void close() throws IOException {
-        if (mAndrolib != null) {
-            mAndrolib.close();
-        }
-    }
-
-    public final static short DECODE_SOURCES_NONE = 0x0000;
-    public final static short DECODE_SOURCES_SMALI = 0x0001;
-    public final static short DECODE_SOURCES_SMALI_ONLY_MAIN_CLASSES = 0x0010;
-
-    public final static short DECODE_RESOURCES_NONE = 0x0100;
-    public final static short DECODE_RESOURCES_FULL = 0x0101;
-
-    public final static short FORCE_DECODE_MANIFEST_NONE = 0x0000;
-    public final static short FORCE_DECODE_MANIFEST_FULL = 0x0001;
-
-    public final static short DECODE_ASSETS_NONE = 0x0000;
-    public final static short DECODE_ASSETS_FULL = 0x0001;
-
-    private File getOutDir() throws AndrolibException {
-        if (mOutDir == null) {
-            throw new AndrolibException("Out dir not set");
-        }
-        return mOutDir;
-    }
-
-    private void writeMetaFile() throws AndrolibException {
-        MetaInfo meta = new MetaInfo();
-        meta.version = Androlib.getVersion();
-        meta.apkFileName = mApkFile.getName();
-
-        if (mResTable != null) {
-            meta.isFrameworkApk = mAndrolib.isFrameworkApk(mResTable);
-            putUsesFramework(meta);
-            putSdkInfo(meta);
-            putPackageInfo(meta);
-            putVersionInfo(meta);
-            putSharedLibraryInfo(meta);
-            putSparseResourcesInfo(meta);
+            });
         } else {
-            putMinSdkInfo(meta);
+            decodeSourcesSmaliJob(outDir, name);
         }
-        putUnknownInfo(meta);
-        putFileCompressionInfo(meta);
-
-        mAndrolib.writeMetaFile(mOutDir, meta);
     }
 
-    private void putUsesFramework(MetaInfo meta) {
-        Set<ResPackage> pkgs = mResTable.listFramePackages();
-        if (pkgs.isEmpty()) {
+    private void decodeSourcesSmaliJob(Path outDir, String name) throws AndrolibException {
+        Log.i(TAG, "Baksmaling " + name + "...");
+        mSmaliDecoder.decode(name, outDir);
+    }
+
+    private void decodeResources(Path outDir) throws AndrolibException, IOException {
+        String name = "resources.arsc";
+        if (!mApkFile.hasEntry(name)) {
             return;
         }
 
-        Integer[] ids = new Integer[pkgs.size()];
-        int i = 0;
-        for (ResPackage pkg : pkgs) {
-            ids[i++] = pkg.getId();
-        }
-        Arrays.sort(ids);
-
-        meta.usesFramework = new UsesFramework();
-        meta.usesFramework.ids = Arrays.asList(ids);
-
-        if (mAndrolib.buildOptions.frameworkTag != null) {
-            meta.usesFramework.tag = mAndrolib.buildOptions.frameworkTag;
+        if (!mConfig.isDecodeResourcesFull()) {
+            copyRawFile(outDir, name);
+        } else {
+            mResDecoder.decodeResources(outDir);
         }
     }
 
-    private void putSdkInfo(MetaInfo meta) {
-        Map<String, String> info = mResTable.getSdkInfo();
-        if (info.size() > 0) {
-            String refValue;
-            if (info.get("minSdkVersion") != null) {
-                refValue = ResXmlPatcher.pullValueFromIntegers(mOutDir, info.get("minSdkVersion"));
-                if (refValue != null) {
-                    info.put("minSdkVersion", refValue);
-                }
-            }
-            if (info.get("targetSdkVersion") != null) {
-                refValue = ResXmlPatcher.pullValueFromIntegers(mOutDir, info.get("targetSdkVersion"));
-                if (refValue != null) {
-                    info.put("targetSdkVersion", refValue);
-                }
-            }
-            if (info.get("maxSdkVersion") != null) {
-                refValue = ResXmlPatcher.pullValueFromIntegers(mOutDir, info.get("maxSdkVersion"));
-                if (refValue != null) {
-                    info.put("maxSdkVersion", refValue);
-                }
-            }
-            meta.sdkInfo = info;
+    private void decodeManifest(Path outDir) throws AndrolibException, IOException {
+        String name = "AndroidManifest.xml";
+        if (!mApkFile.hasEntry(name)) {
+            return;
+        }
+
+        if (mConfig.isDecodeResourcesNone()) {
+            copyRawFile(outDir, name);
+        } else {
+            mResDecoder.decodeManifest(outDir);
         }
     }
 
-    private void putMinSdkInfo(MetaInfo meta) {
-        int minSdkVersion = mAndrolib.getMinSdkVersion();
-        if (minSdkVersion > 0) {
-            Map<String, String> sdkInfo = new LinkedHashMap<>();
-            sdkInfo.put("minSdkVersion", Integer.toString(minSdkVersion));
-            meta.sdkInfo = sdkInfo;
+    private void copyRawFile(Path outDir, String name) throws AndrolibException, IOException {
+        Log.i(TAG, "Copying raw " + name + "...");
+        extractZipEntry(mApkFile.getEntry(name), outDir, name);
+    }
+
+    private void copyOriginalFiles(Path outDir) throws AndrolibException, IOException {
+        Path originalDir = outDir.resolve("original");
+
+        Log.i(TAG, "Copying original files...");
+        Iterator<ZipArchiveEntry> it = mApkFile.entries().iterator();
+        while (it.hasNext()) {
+            ZipArchiveEntry entry = it.next();
+            String name = entry.getName();
+            if (ORIGINAL_FILES_PATTERN.matcher(name).matches()) {
+                extractZipEntry(entry, originalDir, name);
+            }
         }
     }
 
-    private void putPackageInfo(MetaInfo meta) throws AndrolibException {
-        String renamed = mResTable.getPackageRenamed();
-        String original = mResTable.getPackageOriginal();
+    private void copyRawFiles(Path outDir) throws AndrolibException, IOException {
+        Set<String> dexFiles = mSmaliDecoder != null ? mSmaliDecoder.getDexFiles() : Collections.emptySet();
+        Map<String, String> resFileMap = mResDecoder != null ? mResDecoder.getResFileMap() : Collections.emptyMap();
+        boolean noAssets = mConfig.isDecodeAssetsNone();
 
-        int id = mResTable.getPackageId();
+        for (String dirName : RAW_DIRS) {
+            String prefix = dirName + "/";
+            if (!mApkFile.hasEntries(prefix) || (noAssets && dirName.equals("assets"))) {
+                continue;
+            }
+
+            Log.i(TAG, "Copying " + dirName + "...");
+            Iterator<ZipArchiveEntry> it = mApkFile.entries(prefix).iterator();
+            while (it.hasNext()) {
+                ZipArchiveEntry entry = it.next();
+                String name = entry.getName();
+                if (!ORIGINAL_FILES_PATTERN.matcher(name).matches() && !dexFiles.contains(name)
+                        && !resFileMap.containsKey(name)) {
+                    extractZipEntry(entry, outDir, name);
+                }
+            }
+        }
+    }
+
+    private void copyUnknownFiles(Path outDir) throws AndrolibException, IOException {
+        Set<String> dexFiles = mSmaliDecoder != null ? mSmaliDecoder.getDexFiles() : Collections.emptySet();
+        Map<String, String> resFileMap = mResDecoder != null ? mResDecoder.getResFileMap() : Collections.emptyMap();
+        Path unknownDir = outDir.resolve("unknown");
+
+        Log.i(TAG, "Copying unknown files...");
+        Iterator<ZipArchiveEntry> it = mApkFile.entries().iterator();
+        while (it.hasNext()) {
+            ZipArchiveEntry entry = it.next();
+            String name = entry.getName();
+            if (!STANDARD_FILES_PATTERN.matcher(name).matches() && !dexFiles.contains(name)
+                    && !resFileMap.containsKey(name)) {
+                extractZipEntry(entry, unknownDir, name);
+            }
+        }
+    }
+
+    private void extractZipEntry(ZipArchiveEntry entry, Path outDir, String outName) throws IOException {
         try {
-            id = mResTable.getPackage(renamed).getId();
-        } catch (UndefinedResObjectException ignored) {}
-
-        if (Strings.isNullOrEmpty(original)) {
-            return;
-        }
-
-        meta.packageInfo = new PackageInfo();
-
-        // only put rename-manifest-package into apktool.yml, if the change will be required
-        if (!renamed.equalsIgnoreCase(original)) {
-            meta.packageInfo.renameManifestPackage = renamed;
-        }
-        meta.packageInfo.forcedPackageId = String.valueOf(id);
-    }
-
-    private void putVersionInfo(MetaInfo meta) {
-        VersionInfo info = mResTable.getVersionInfo();
-        String refValue = ResXmlPatcher.pullValueFromStrings(mOutDir, info.versionName);
-        if (refValue != null) {
-            info.versionName = refValue;
-        }
-        meta.versionInfo = info;
-    }
-
-    private void putSharedLibraryInfo(MetaInfo meta) {
-        meta.sharedLibrary = mResTable.getSharedLibrary();
-    }
-
-    private void putSparseResourcesInfo(MetaInfo meta) {
-        meta.sparseResources = mResTable.getSparseResources();
-    }
-
-    private void putUnknownInfo(MetaInfo meta) {
-        meta.unknownFiles = mAndrolib.mResUnknownFiles.getUnknownFiles();
-    }
-
-    private void putFileCompressionInfo(MetaInfo meta) {
-        if (mUncompressedFiles != null && !mUncompressedFiles.isEmpty()) {
-            meta.doNotCompress = mUncompressedFiles;
+            entry.extract(outDir.resolve(ZipUtils.normalizeForFs(outName)));
+        } catch (IllegalArgumentException | IOException ex) {
+            Log.w(TAG, "Could not extract ZIP entry: %s (%s)", entry.getName(), ex.getMessage());
         }
     }
 
-    private final Androlib mAndrolib;
+    private void writeApkInfo(Path outDir) throws AndrolibException, IOException {
+        ApkInfo apkInfo = mApkFile.getApkInfo();
+        apkInfo.setVersion(mConfig.getVersion());
 
-    private final static Logger LOGGER = Logger.getLogger(Androlib.class.getName());
+        // If we did not decode the manifest, store the inferred dex opcode API level.
+        if (mConfig.isDecodeResourcesNone() || !mApkFile.hasEntry("AndroidManifest.xml")) {
+            int apiLevel = mSmaliDecoder != null ? mSmaliDecoder.getInferredApiLevel() : 0;
+            if (apiLevel > 0) {
+                apkInfo.getSdkInfo().setMinSdkVersion(Integer.toString(apiLevel));
+            }
+        }
 
-    private ExtFile mApkFile;
-    private File mOutDir;
-    private ResTable mResTable;
-    private short mDecodeSources = DECODE_SOURCES_SMALI;
-    private short mDecodeResources = DECODE_RESOURCES_FULL;
-    private short mForceDecodeManifest = FORCE_DECODE_MANIFEST_NONE;
-    private short mDecodeAssets = DECODE_ASSETS_FULL;
-    private boolean mForceDelete = false;
-    private boolean mKeepBrokenResources = false;
-    private boolean mBakDeb = true;
-    private Collection<String> mUncompressedFiles;
-    private boolean mAnalysisMode = false;
-    private int mApiLevel = 0;
+        // Record uncompressed files.
+        Map<String, String> resFileMap = mResDecoder != null ? mResDecoder.getResFileMap() : Collections.emptyMap();
+        Set<String> uncompressedExts = new HashSet<>();
+        Set<String> uncompressedFiles = new HashSet<>();
+
+        Iterator<ZipArchiveEntry> it = mApkFile.entries().filter(ZipArchiveEntry::isStored).iterator();
+        while (it.hasNext()) {
+            ZipArchiveEntry entry = it.next();
+            String name = entry.getName();
+            name = resFileMap.getOrDefault(name, name);
+            String ext;
+            if (entry.getSize() > 0 && !(ext = IOUtils.getFileExtension(name, '/')).isEmpty()
+                    && NO_COMPRESS_EXTS.contains(ext)) {
+                uncompressedExts.add(ext);
+            } else {
+                uncompressedFiles.add(name);
+            }
+        }
+
+        // Exclude files with an already recorded extension.
+        if (!uncompressedExts.isEmpty() && !uncompressedFiles.isEmpty()) {
+            uncompressedFiles.removeIf(name -> uncompressedExts.contains(IOUtils.getFileExtension(name, '/')));
+        }
+
+        // Update apk info.
+        List<String> doNotCompress = apkInfo.getDoNotCompress();
+        if (!uncompressedExts.isEmpty()) {
+            List<String> uncompressedExtsList = new ArrayList<>(uncompressedExts);
+            uncompressedExtsList.sort(null);
+            doNotCompress.addAll(uncompressedExtsList);
+        }
+        if (!uncompressedFiles.isEmpty()) {
+            List<String> uncompressedFilesList = new ArrayList<>(uncompressedFiles);
+            uncompressedFilesList.sort(null);
+            doNotCompress.addAll(uncompressedFilesList);
+        }
+
+        // Serialize apk info to file.
+        apkInfo.save(outDir.resolve("apktool.yml"));
+    }
 }
